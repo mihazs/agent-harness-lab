@@ -506,7 +506,42 @@ def _repair_request(error, reused):
             + ' Fix only this defect in /work, keep everything else, and finish.')
 
 
-def validate_manifest(path, baseline, candidate, paths, runner, remaining, used_heldout, *, grader_backend=None, experiment_spec=None, control_custody=None, expected_snapshot=None, expected_deadline=None, bank_sha256=None):
+def _check_verification_route(task, fixture, complete, runner, remaining):
+    """Probe a command-specific task inside disposable copies, at the native grader boundary."""
+    route = task['verification']
+    argv = route.get('argv') if isinstance(route, dict) else None
+    cwd = route.get('cwd') if isinstance(route, dict) else None
+    diagnostic = route.get('failure_contains') if isinstance(route, dict) else None
+    if (not isinstance(argv, list) or not 1 <= len(argv) <= 32
+            or any(not isinstance(arg, str) or not 1 <= len(arg) <= 1024 or '\0' in arg for arg in argv)
+            or not isinstance(cwd, str) or not 1 <= len(cwd) <= 512 or '\0' in cwd
+            or Path(cwd).is_absolute() or '..' in Path(cwd).parts
+            or not isinstance(diagnostic, str) or not 1 <= len(diagnostic.strip()) <= 300):
+        raise _author_defect(f"Invalid verification declaration for task {task['id']}")
+    for source, should_pass in ((fixture, False), (complete, True)):
+        if remaining() <= 0:
+            raise TimeoutError('Improvement budget exhausted before verification route check')
+        with tempfile.TemporaryDirectory(prefix='.verification-', dir=fixture.parent) as scratch:
+            workspace = Path(scratch) / 'workspace'
+            shutil.copytree(source, workspace)
+            directory = workspace / cwd
+            if not directory.is_dir():
+                raise _author_defect(f"Verification working directory is absent for task {task['id']}: {cwd}")
+            run = runner.execute(argv, directory, min(30, remaining()), env=runner.native_environment('grader'))
+        output = (run['stdout'] + '\n' + run['stderr']).strip()
+        status = run['exit_code']
+        expected = status == 0 if should_pass else status is not None and status > 0 and diagnostic in output
+        if run['timeout'] or not expected:
+            state = 'complete control' if should_pass else 'starting fixture'
+            expectation = 'pass' if should_pass else 'fail with the declared behavioral diagnostic'
+            raise _author_defect(
+                f"Verification route rejected for task {task['id']}",
+                f"On the {state} of task {task['id']}, run its exact project verification command from its declared directory. "
+                f"It must {expectation}. Exit: {status!r}. Last output: {output[-400:]!r}. "
+                "Repair the fixture or command setup; a different grader command does not prove this route works.")
+
+
+def validate_manifest(path, baseline, candidate, paths, runner, remaining, used_heldout, *, grader_backend=None, experiment_spec=None, control_custody=None, expected_snapshot=None, expected_deadline=None, bank_sha256=None, check_verification=False):
     def check_owned():
         if expected_snapshot is not None:
             from .evaluation.working_state import WorkingState
@@ -637,6 +672,12 @@ def validate_manifest(path, baseline, candidate, paths, runner, remaining, used_
             if available <= 0: raise TimeoutError('Improvement budget exhausted before grader self-test')
             # The complete control is the reference completion: it must be gradable inside the per-trial timeout the trials will get.
             complete, per_trial = check['state'] == 'complete', trial_timeout(manifest, available, planned)
+            if complete and check_verification and task.get('verification') is not None:
+                _check_verification_route(task, fixture, workspace, runner, remaining)
+                available = remaining()
+                if available <= 0:
+                    raise TimeoutError('Improvement budget exhausted before grader self-test')
+                per_trial = trial_timeout(manifest, available, planned)
             cap, began = min(per_trial if complete else 30, available), now()
             if grader_backend is not None:
                 bundle, allowed, frozen = grader_contracts[task['id']]
@@ -1531,6 +1572,8 @@ The parent will reject incomplete/changed inputs, regressions, unsupported ties,
                 raise ValueError('Evaluation construction changed frozen harness inputs')
             options, fresh = dict(grader_backend=grading), set(used_heldout)
             if bank is not None: options['bank_sha256'] = args.project_settings['bank']['sha256']
+            if _installs(args) and bank is None and grading is None:
+                options['check_verification'] = True
             # The staged paths and empty skills are the controller's own values: an author who rewrote them costs no repair pass.
             authored = json.loads(manifest_path.read_text()) if manifest_path.is_file() else None
             if isinstance(authored, dict) and (authored.get('skills') or sorted(authored.get('harness_paths') or []) != sorted(paths)):
@@ -1620,6 +1663,9 @@ because the trial can read the real machine's file at that path.
 The task text must never forbid a step the grader requires (for example "do not install packages" beside a grader that needs
 an installed tool), and everything the grader checks must be reachable offline from the fixture itself.
 Fixtures must be subdirectories here and graders must be outside every fixture/control directory.
+Each task fixture and grader control has a hard limit of {MAX_FILES} files and {MAX_BYTES // (1024 * 1024)} MiB. Keep only
+the files needed to reproduce the task. Use tools already available offline. Do not copy dependency trees, tool binaries,
+build outputs or a whole project checkout into a fixture or control.
 Grade observable output/state, never source-word presence or an agent's own claims. Use synthetic
 stand-ins when production access would be needed. No credentials or production mutations.
 For each task supply grader_self_tests: task id, state broken/partial/complete, fixture directory.
@@ -1648,6 +1694,16 @@ Give each task exactly three grader_self_tests entries: one broken, one partial 
 Graders report by exit code alone: 0 for pass, 1 for fail. Declare no grader_bundles here: a declared bundle
 switches every grader to a typed result (one JSON object on stdout with schema_version=1, valid=true,
 outcome=boolean, grader_id and grader_version, exit 0 for true and 1 for false), and any other output is a grader error.
+"""
+            if _installs(args) and bank is None and grading is None:
+                evaluation_prompt += """
+For a task testing whether the agent discovers or runs a verification command, add a verification object to the task:
+{"argv": ["the", "actual", "command"], "cwd": ".", "failure_contains": "diagnostic for the seeded behavioral defect"}.
+Take the exact entry point from the project's checks and preserve its workspace configuration and offline tool setup in both
+the starting fixture and the complete grader control. The controller runs this same command against both. It must reach the
+intended check and fail for the seeded defect on the starting fixture, then succeed on the complete control. A missing workspace,
+missing tool, or setup failure is not the seeded defect. A grader that runs a lower-level substitute cannot validate the entry point.
+Keep the command out of the task prompt. Omit verification for tasks that do not test a command.
 """
             if grading is not None:
                 evaluation_prompt += """
@@ -1865,8 +1921,21 @@ All bundles and controls stay outside task fixtures; no grader command is execut
             result.pop('instruction_removal',None)
             result.update(status='inconclusive',reason=vacuity.REASON)
             break
-        lost, dismissed = _flips(trials)[1], False
-        if _installs(args) and bank is None and lost and evaluated['inputs_unchanged'] and all(t['status'] in ('passed', 'failed') for t in trials):
+        same = {}
+        if recheckable:
+            # A claim task both arms fail often means the task or grader decided, not the harness. Refining against
+            # it would fit the change to a grader artifact, so the author checks those tasks first, with the same candidate.
+            said = {(t['task'], t['version']): ' '.join(str((t.get('grader') or {}).get('stdout') or '').split())[:300]
+                    for t in trials if t['split'] != 'regression' and t['status'] == 'failed'}
+            # A grader that prints nothing gives no evidence either way, so only stated reasons count. The two reasons need
+            # not match: graders quote each arm's own output, and a grader that rejects every end state fails both arms anyway.
+            same = {task: said[task, 'baseline'] + (' | changed harness: ' + said[task, 'candidate'] if said[task, 'candidate'] != said[task, 'baseline'] else '')
+                    for task, version in said if version == 'baseline' and said[task, 'baseline'] and said.get((task, 'candidate'))}
+        gained, lost = _flips(trials)
+        dismissed = False
+        # A screen with no gain and a shared failure will be rechecked. Its one-off loss cannot authorize adoption.
+        recheck_first = bool(same) and not gained
+        if _installs(args) and bank is None and lost and not recheck_first and evaluated['inputs_unchanged'] and all(t['status'] in ('passed', 'failed') for t in trials):
             # A loss seen once is no more trusted than a fix seen once (a faulty grader or run-to-run noise can cause it): the lost
             # tasks are repeated in both arms, each read the other way round, and only a reproduced loss counts. Unaffordable or
             # unfaithful repeats leave the run as it was. When no loss reproduces, the lost tasks drop out of the decisions below.
@@ -2028,21 +2097,12 @@ All bundles and controls stay outside task fixtures; no grader command is execut
         if (_installs(args) and bank is None and attempt == base and evaluated['inputs_unchanged'] and fixed and not lost
                 and broken and all(outcome[task, version] == 'failed' for task in broken for version in ('baseline', 'candidate'))):
             rebuild_controls = broken
-        if recheckable and not rebuild_controls:
-            # A claim task both arms fail often means the task or grader decided, not the harness. Refining against
-            # it would fit the change to a grader artifact, so the author checks those tasks first, with the same candidate.
-            said = {(t['task'], t['version']): ' '.join(str((t.get('grader') or {}).get('stdout') or '').split())[:300]
-                    for t in trials if t['split'] != 'regression' and t['status'] == 'failed'}
-            # A grader that prints nothing gives no evidence either way, so only stated reasons count. The two reasons need
-            # not match: graders quote each arm's own output, and a grader that rejects every end state fails both arms anyway.
-            same = {task: said[task, 'baseline'] + (' | changed harness: ' + said[task, 'candidate'] if said[task, 'candidate'] != said[task, 'baseline'] else '')
-                    for task, version in said if version == 'baseline' and said[task, 'baseline'] and said.get((task, 'candidate'))}
-            if same:
-                suspect, rechecks, base = same, rechecks + 1, attempt + 1
-                # The rebuilt evaluation is a new measured attempt: nothing later may be judged on the tasks it replaces.
-                prune, prune_targets, refine_frozen = [], [], False
-                result['rechecks_run'] = rechecks
-                continue
+        if same and not rebuild_controls:
+            suspect, rechecks, base = same, rechecks + 1, attempt + 1
+            # The rebuilt evaluation owns its tasks; no later refinement may use the tasks it replaces.
+            prune, prune_targets, refine_frozen = [], [], False
+            result['rechecks_run'] = rechecks
+            continue
         if quiet is not None:  # no grader said why: a recheck has nothing to go on
             result.pop('instruction_removal',None)
             result.update(status='inconclusive',reason='evaluation_uninformative',evaluation_uninformative=quiet)

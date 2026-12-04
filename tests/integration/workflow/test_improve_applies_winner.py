@@ -954,3 +954,43 @@ def test_a_trial_that_timed_out_once_is_a_failed_trial_the_repeats_judge(cli, tm
     assert marker.exists()
     assert receipt['regression_check']['confirmed'] == [] and receipt['regression_check']['tasks']['regression']['verdict'] == 'not_confirmed', receipt
     assert (code, receipt['status']) == (0, 'applied'), receipt
+
+
+def test_verification_route_repairs_fixture_before_trials(cli, tmp_path):
+    # The ordinary grader only reads the artifact. It passes on the complete
+    # control even if the project's verification command cannot start.
+    marker = tmp_path / 'trials'
+    agent = COUNTED.replace('@COUNTER@', repr(str(marker)))
+    for directory in ('folder', 'control'):
+        agent = agent.replace(f'{directory}.mkdir()', f'{directory}.mkdir(exist_ok=True)')
+    start = "  (evaluation/'manifest.json').write_text"
+    setup = f"""
+  assert not p({str(marker)!r}).exists()
+  repaired = 'declared behavioral diagnostic' in prompt
+  route = ("from pathlib import Path; import sys; p=Path('verification input'); "
+           "sys.exit('missing workspace' if not p.exists() else ('seeded failure' if p.read_text()=='fail' else 0))")
+  tasks[0]['verification'] = dict(argv=[sys.executable, '-c', route], cwd='.', failure_contains='seeded failure')
+  if repaired:
+   (evaluation/'development'/'verification input').write_text('fail')
+  (evaluation/'development-complete'/'verification input').write_text('pass')
+"""
+    code, receipt, _ = cli(agent=agent.replace(start, setup + start))
+    assert (code, receipt['status']) == (0, 'applied'), receipt
+    assert marker.is_file()
+    assert (Path(receipt['output']) / 'preparation/evaluation-0/development/verification input').read_text() == 'fail'
+
+
+def test_shared_claim_failure_is_rechecked_before_one_off_loss(cli):
+    agent = workflow_fixture.FAKE.replace(
+        "assert (w/'artifact').read_text()=='done';",
+        "assert (w/'artifact').read_text()=='done' or print('check failed');",
+    ).replace(
+        PASSES,
+        "'done' if not phase.startswith('0') or phase.endswith('regression') or (not good and phase.endswith('heldout'))",
+    )
+    _, receipt, _ = cli(agent=agent)
+    output = Path(receipt['output'])
+    assert (output / 'evaluation-0/results.json').is_file()
+    assert (output / 'evaluation-1/results.json').is_file()
+    assert receipt['tasks_rechecked'] == dict(tasks=['development'], attempt=1), receipt
+    assert not list(output.glob('evaluation-0-regress-*'))
