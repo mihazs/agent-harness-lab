@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.241.3
+
+### Patch Changes
+
+- 1fe0aa9: Check project verification commands against the starting fixture and complete control before native improvement trials. Recheck shared task failures before repeating a one-off loss when the screen shows no candidate gain.
+
 ## 0.241.2
 
 ### Patch Changes
